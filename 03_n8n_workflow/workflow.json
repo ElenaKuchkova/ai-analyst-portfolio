@@ -1,0 +1,253 @@
+{
+  "name": "AI Triage — Webhook to Ollama with Fallback",
+  "nodes": [
+    {
+      "id": "node-webhook",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-triage",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-http",
+      "name": "Ollama LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:11434/v1/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer ollama"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({model: \"qwen2.5:3b\",temperature: 0,response_format: { type: \"json_object\" },messages: [{ role: \"system\", content: \"\\u0422\\u044b \\u2014 AI-\\u0430\\u0441\\u0441\\u0438\\u0441\\u0442\\u0435\\u043d\\u0442 \\u043f\\u0435\\u0440\\u0432\\u043e\\u0439 \\u043b\\u0438\\u043d\\u0438\\u0438 \\u043f\\u043e\\u0434\\u0434\\u0435\\u0440\\u0436\\u043a\\u0438. \\u041a\\u043b\\u0430\\u0441\\u0441\\u0438\\u0444\\u0438\\u0446\\u0438\\u0440\\u0443\\u0439 \\u043e\\u0431\\u0440\\u0430\\u0449\\u0435\\u043d\\u0438\\u0435 \\u043a\\u043b\\u0438\\u0435\\u043d\\u0442\\u0430 \\u0438 \\u0432\\u0435\\u0440\\u043d\\u0438 \\u0421\\u0422\\u0420\\u041e\\u0413\\u041e JSON \\u0431\\u0435\\u0437 markdown:\\n{\\\"category\\\": \\\"returns|delivery|billing|other\\\", \\\"priority\\\": \\\"low|medium|high\\\", \\\"summary\\\": \\\"\\u043a\\u0440\\u0430\\u0442\\u043a\\u0430\\u044f \\u0441\\u0443\\u0442\\u044c \\u0432 1 \\u043f\\u0440\\u0435\\u0434\\u043b\\u043e\\u0436\\u0435\\u043d\\u0438\\u0438\\\", \\\"needs_clarification\\\": true|false, \\\"questions\\\": [\\\"\\u0443\\u0442\\u043e\\u0447\\u043d\\u044f\\u044e\\u0449\\u0438\\u0439 \\u0432\\u043e\\u043f\\u0440\\u043e\\u0441\\\"]}\\n\\u0415\\u0441\\u043b\\u0438 \\u0432 \\u0442\\u0435\\u043a\\u0441\\u0442\\u0435 \\u043d\\u0435 \\u0445\\u0432\\u0430\\u0442\\u0430\\u0435\\u0442 \\u0434\\u0430\\u043d\\u043d\\u044b\\u0445 (\\u043d\\u043e\\u043c\\u0435\\u0440 \\u0437\\u0430\\u043a\\u0430\\u0437\\u0430, \\u0441\\u0443\\u0442\\u044c \\u043f\\u0440\\u043e\\u0431\\u043b\\u0435\\u043c\\u044b), \\u0441\\u0442\\u0430\\u0432\\u044c needs_clarification=true \\u0438 \\u0434\\u043e\\u0431\\u0430\\u0432\\u044c \\u0432\\u043e\\u043f\\u0440\\u043e\\u0441\\u044b.\" },{ role: \"user\", content: $json.body.text || \"\" }]}) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "node-code",
+      "name": "Validate & Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const res = $input.item.json;\nconst webhookBody = $('Webhook').item.json.body || {};\n\n// Если HTTP-узел упал (onError = continueErrorOutput)\nif (res.error) {\n  return {\n    json: {\n      status: \"manual_review\",\n      route: \"manual_review\",\n      reason: \"LLM request failed: \" + JSON.stringify(res.error),\n      original: webhookBody\n    }\n  };\n}\n\nconst content = res?.choices?.[0]?.message?.content || \"\";\nif (!content.trim()) {\n  return {\n    json: {\n      status: \"manual_review\",\n      route: \"manual_review\",\n      reason: \"Empty LLM response\",\n      original: webhookBody\n    }\n  };\n}\n\nlet parsed;\ntry {\n  const cleaned = String(content).replace(/```json/g, \"\").replace(/```/g, \"\").trim();\n  parsed = JSON.parse(cleaned);\n} catch (e) {\n  return {\n    json: {\n      status: \"manual_review\",\n      route: \"manual_review\",\n      reason: \"Invalid JSON from LLM: \" + e.message,\n      raw: content,\n      original: webhookBody\n    }\n  };\n}\n\nconst validCategories = [\"returns\", \"delivery\", \"billing\", \"other\"];\nconst validPriorities = [\"low\", \"medium\", \"high\"];\n\nif (!parsed.category || !validCategories.includes(parsed.category)) {\n  return {\n    json: {\n      status: \"manual_review\",\n      route: \"manual_review\",\n      reason: \"Invalid category: \" + parsed.category,\n      raw: content,\n      original: webhookBody\n    }\n  };\n}\n\nreturn {\n  json: {\n    status: \"auto\",\n    route: \"auto\",\n    data: {\n      category: parsed.category,\n      priority: validPriorities.includes(parsed.priority) ? parsed.priority : \"medium\",\n      summary: parsed.summary || \"\",\n      needs_clarification: Boolean(parsed.needs_clarification),\n      questions: Array.isArray(parsed.questions) ? parsed.questions : []\n    },\n    original: webhookBody\n  }\n};"
+      }
+    },
+    {
+      "id": "node-switch",
+      "name": "Auto or Manual",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        980,
+        240
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.route }}",
+                    "rightValue": "auto",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "auto"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-auto",
+      "name": "Auto Queue",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1240,
+        160
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "node-manual",
+      "name": "Manual Review",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1240,
+        320
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "node-manual-err",
+      "name": "HTTP Error Fallback",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        720,
+        440
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "node-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1520,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Ollama LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama LLM": {
+      "main": [
+        [
+          {
+            "node": "Validate & Route",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Error Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Route": {
+      "main": [
+        [
+          {
+            "node": "Auto or Manual",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto or Manual": {
+      "main": [
+        [
+          {
+            "node": "Auto Queue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Manual Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto Queue": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Review": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Error Fallback": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
